@@ -59,12 +59,14 @@ const paypalApi = async (path: string, init?: RequestInit) => {
 };
 
 // Catálogo oficial de items facturables de Uni-Verso693 & Zokify
+// `plan` marks the items that activate a Zokify subscription; add-ons and one-off services have none.
 export const CATALOG: Record<
   string,
-  { id: string; title: string; category: string; amount: number; amountUsd: number; description: string; frequency?: string; badge?: string }
+  { id: string; title: string; category: string; amount: number; amountUsd: number; description: string; frequency?: string; badge?: string; plan?: string }
 > = {
   'sokify-esencial-mensual': {
     id: 'sokify-esencial-mensual',
+    plan: 'esencial',
     title: 'Zokify · Plan Esencial (Mensual)',
     category: 'sokify',
     amount: 5900,
@@ -75,6 +77,7 @@ export const CATALOG: Record<
   },
   'sokify-esencial-anual': {
     id: 'sokify-esencial-anual',
+    plan: 'esencial',
     title: 'Zokify · Plan Esencial (Anual)',
     category: 'sokify',
     amount: 39900,
@@ -85,6 +88,7 @@ export const CATALOG: Record<
   },
   'sokify-basico-mensual': {
     id: 'sokify-basico-mensual',
+    plan: 'basico',
     title: 'Zokify · Plan Básico (Mensual)',
     category: 'sokify',
     amount: 29900,
@@ -95,6 +99,7 @@ export const CATALOG: Record<
   },
   'sokify-basico-anual': {
     id: 'sokify-basico-anual',
+    plan: 'basico',
     title: 'Zokify · Plan Básico (Anual)',
     category: 'sokify',
     amount: 299000,
@@ -105,6 +110,7 @@ export const CATALOG: Record<
   },
   'sokify-mensual': {
     id: 'sokify-mensual',
+    plan: 'avanzado',
     title: 'Zokify · Plan Avanzado (Mensual)',
     category: 'sokify',
     amount: 15900,
@@ -115,6 +121,7 @@ export const CATALOG: Record<
   },
   'sokify-avanzado-mensual': {
     id: 'sokify-avanzado-mensual',
+    plan: 'avanzado',
     title: 'Zokify · Plan Avanzado (Mensual)',
     category: 'sokify',
     amount: 15900,
@@ -125,6 +132,7 @@ export const CATALOG: Record<
   },
   'sokify-anual': {
     id: 'sokify-anual',
+    plan: 'avanzado',
     title: 'Zokify · Plan Avanzado (Anual)',
     category: 'sokify',
     amount: 69900,
@@ -135,6 +143,7 @@ export const CATALOG: Record<
   },
   'sokify-avanzado-anual': {
     id: 'sokify-avanzado-anual',
+    plan: 'avanzado',
     title: 'Zokify · Plan Avanzado (Anual)',
     category: 'sokify',
     amount: 69900,
@@ -145,6 +154,7 @@ export const CATALOG: Record<
   },
   'sokify-pro-mensual': {
     id: 'sokify-pro-mensual',
+    plan: 'pro',
     title: 'Zokify · Plan Pro (Mensual)',
     category: 'sokify',
     amount: 24900,
@@ -155,6 +165,7 @@ export const CATALOG: Record<
   },
   'sokify-pro-anual': {
     id: 'sokify-pro-anual',
+    plan: 'pro',
     title: 'Zokify · Plan Pro (Anual)',
     category: 'sokify',
     amount: 119900,
@@ -165,6 +176,7 @@ export const CATALOG: Record<
   },
   'sokify-anual-ia': {
     id: 'sokify-anual-ia',
+    plan: 'avanzado',
     title: 'Zokify · Plan Anual + Copiloto IA WhatsApp',
     category: 'sokify',
     amount: 88900,
@@ -251,8 +263,28 @@ const activateSokifyRestaurant = async (payload: {
 }) => {
   const slug = String(payload.restaurantSlug || '').trim();
   const itemId = String(payload.itemId || '').trim();
+  const item = CATALOG[itemId];
   const secret = process.env.SOKIFY_WEBHOOK_SECRET;
-  if (!slug || !itemId.startsWith('sokify-') || !secret) return;
+  // Only catalog plans activate a restaurant: Sokify guesses the plan from the itemId text, so an
+  // invented id or an add-on would otherwise grant (or overwrite) a plan nobody paid for.
+  if (!slug || !item?.plan || !secret) return;
+
+  const expected = payload.currency === 'USD' ? item.amountUsd : payload.currency === 'CLP' ? item.amount : Infinity;
+  if (!(Number(payload.amount) >= expected)) {
+    console.error(`Sokify activation refused: paid ${payload.amount} ${payload.currency} for ${itemId}`);
+    return;
+  }
+
+  // One activation per payment, so a replayed webhook cannot renew the plan again.
+  let r: Redis;
+  const lockKey = `u693:activated:${payload.provider}:${payload.paymentId}`;
+  try {
+    r = Redis.fromEnv();
+    if ((await r.set(lockKey, new Date().toISOString(), { nx: true })) !== 'OK') return;
+  } catch (err) {
+    console.error('Sokify activation skipped: idempotency check failed', err);
+    return;
+  }
 
   const url = process.env.SOKIFY_ACTIVATION_URL || 'https://sokify.app/api/pago';
   try {
@@ -262,14 +294,16 @@ const activateSokifyRestaurant = async (payload: {
         'content-type': 'application/json',
         'x-sokify-secret': secret,
       },
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ ...payload, plan: item.plan }),
       signal: AbortSignal.timeout(10000),
     });
     if (!res.ok) {
       console.error('Sokify activation failed:', res.status, await res.text().catch(() => ''));
+      await r.del(lockKey).catch(() => {});
     }
   } catch (err) {
     console.error('Sokify activation request error:', err);
+    await r.del(lockKey).catch(() => {});
   }
 };
 
@@ -342,14 +376,20 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       }
       const b = (req.body ?? {}) as Record<string, any>;
       const paypalOrderId = String(b.token || b.paypalOrderId || '').trim();
-      const restaurantSlug = String(b.ref || b.restaurantSlug || '').trim();
-      const itemId = String(b.item || '').trim();
-      const orderId = String(b.orderId || '').trim();
 
       if (!paypalOrderId) {
         res.status(400).json({ error: 'token de PayPal requerido' });
         return;
       }
+
+      // Item and restaurant come from what we stored when creating the order, never from the
+      // browser: otherwise a cheap order could be captured as any plan for any restaurant.
+      const stored = await Redis.fromEnv()
+        .get<{ orderId: string; itemId: string; restaurantSlug: string }>(`u693:pporder:${paypalOrderId}`)
+        .catch(() => null);
+      const restaurantSlug = stored?.restaurantSlug || '';
+      const itemId = stored?.itemId || '';
+      const orderId = stored?.orderId || '';
 
       const { ok, status, data } = await paypalApi(
         `/v2/checkout/orders/${encodeURIComponent(paypalOrderId)}/capture`,
@@ -429,9 +469,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const provider = b.provider === 'paypal' ? 'paypal' : 'mercadopago';
       const itemId = String(b.item || 'sokify-mensual');
       const standardItem = CATALOG[itemId];
+      if (itemId !== 'custom' && !standardItem) {
+        res.status(400).json({ error: 'Producto no válido.' });
+        return;
+      }
 
       // Monto y título: estándar del catálogo o personalizado
-      const isCustom = itemId === 'custom' || !standardItem;
+      const isCustom = itemId === 'custom';
       const title = isCustom ? String(b.title || 'Servicio Profesional Uni-Verso693').slice(0, 120) : standardItem.title;
       const amount = isCustom ? Math.max(1000, Math.round(Number(b.amount) || 10000)) : standardItem.amount;
       const amountUsd = isCustom
@@ -490,6 +534,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         const link = (data.links as any[])?.find((l) => l.rel === 'payer-action' || l.rel === 'approve');
         if (!link?.href) {
           throw new Error('No se obtuvo link de redirección de PayPal');
+        }
+
+        try {
+          await Redis.fromEnv().set(
+            `u693:pporder:${data.id}`,
+            { orderId, itemId, restaurantSlug },
+            { ex: 60 * 60 * 24 * 30 }
+          );
+        } catch (err) {
+          console.error('PayPal order record failed (capture will not activate Sokify)', err);
         }
 
         // Registrar lead en CRM
